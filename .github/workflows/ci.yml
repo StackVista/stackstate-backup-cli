@@ -13,7 +13,7 @@ permissions: {}
 
 env:
   # renovate: datasource=github-releases depName=goreleaser/goreleaser
-  GORELEASER_VERSION: v2.20.3
+  GORELEASER_VERSION: v2.20.4
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
