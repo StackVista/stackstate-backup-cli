@@ -8,7 +8,7 @@ require (
 	github.com/aws/aws-sdk-go-v2 v1.49.1
 	github.com/aws/aws-sdk-go-v2/config v1.33.30
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.11
-	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.2
+	github.com/aws/aws-sdk-go-v2/service/s3 v1.118.1
 	github.com/elastic/go-elasticsearch/v8 v8.19.7
 	github.com/go-playground/validator/v10 v10.30.6
 	github.com/go-zookeeper/zk v1.0.4
