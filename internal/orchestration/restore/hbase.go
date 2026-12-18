@@ -25,11 +25,16 @@ const (
 	// HDFS and HBase flush and hand off regions on shutdown, which outlasts the generic pod timeout.
 	hbaseTerminationTimeout = 10 * time.Minute
 	hbaseReadyTimeout       = 15 * time.Minute
-	hbaseIDCheckInterval    = 5 * time.Second
+	hbaseReadyCheckInterval = 5 * time.Second
 	hbaseIDZnode            = "/hbase/hbaseid"
+	hbaseRSZnode            = "/hbase/rs"
+	hbaseMetaZnode          = "/hbase/meta-region-server"
 )
 
-func deleteRecursive(zkConn *zk.Conn, path string, logger *logger.Logger) error {
+func deleteRecursive(ctx context.Context, zkConn *zk.Conn, path string, logger *logger.Logger) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("stopped before deleting znode %s: %w", path, err)
+	}
 	children, _, err := zkConn.Children(path)
 	switch {
 	case errors.Is(err, zk.ErrNoNode):
@@ -38,13 +43,13 @@ func deleteRecursive(zkConn *zk.Conn, path string, logger *logger.Logger) error 
 		logger.Warningf("Unable to list znode for %s: %v", path, err)
 	default:
 		for _, child := range children {
-			if err := deleteRecursive(zkConn, path+"/"+child, logger); err != nil {
+			if err := deleteRecursive(ctx, zkConn, path+"/"+child, logger); err != nil {
 				return err
 			}
 		}
 	}
 	if err := zkConn.Delete(path, -1); err != nil && !errors.Is(err, zk.ErrNoNode) {
-		return err
+		return fmt.Errorf("failed to delete znode %s: %w", path, err)
 	}
 	return nil
 }
@@ -78,10 +83,10 @@ func WipePVCs(ctx context.Context, k8sClient *k8s.Client, namespace, zkQuorum st
 		logger.Println()
 		logger.Infof("Removing HBase and Tephra nodes from Zookeeper")
 
-		if err := deleteRecursive(zkConn, "/hbase", logger); err != nil {
+		if err := deleteRecursive(ctx, zkConn, "/hbase", logger); err != nil {
 			return scaleUpHBaseAfterError(k8sClient, namespace, logger, err)
 		}
-		if err := deleteRecursive(zkConn, "/tx.service", logger); err != nil {
+		if err := deleteRecursive(ctx, zkConn, "/tx.service", logger); err != nil {
 			return scaleUpHBaseAfterError(k8sClient, namespace, logger, err)
 		}
 
@@ -96,14 +101,17 @@ func WipePVCs(ctx context.Context, k8sClient *k8s.Client, namespace, zkQuorum st
 		LabelSelector: hbaseSelector,
 	})
 	if err != nil {
-		return scaleUpHBaseAfterError(k8sClient, namespace, logger, err)
+		return scaleUpHBaseAfterError(k8sClient, namespace, logger, fmt.Errorf("failed to list HBase PVCs (selector %s): %w", hbaseSelector, err))
 	}
 
 	logger.Println()
 	logger.Infof("Deleting PVCs")
 	for _, pvc := range pvcs.Items {
+		if err := ctx.Err(); err != nil {
+			return scaleUpHBaseAfterError(k8sClient, namespace, logger, fmt.Errorf("stopped before deleting PVC %s: %w", pvc.Name, err))
+		}
 		if err := k8sClient.DeletePVC(pvc.Namespace, pvc.Name); err != nil {
-			return scaleUpHBaseAfterError(k8sClient, namespace, logger, err)
+			return scaleUpHBaseAfterError(k8sClient, namespace, logger, fmt.Errorf("failed to delete PVC %s: %w", pvc.Name, err))
 		}
 		logger.Infof("  - %s", pvc.Name)
 	}
@@ -116,8 +124,9 @@ func WipePVCs(ctx context.Context, k8sClient *k8s.Client, namespace, zkQuorum st
 	return waitForHBase(ctx, k8sClient, namespace, zkQuorum, logger)
 }
 
-// waitForHBase blocks until HBase can serve the restore job, which otherwise fails with NoNode for /hbase/hbaseid.
-// Pod readiness alone is not enough: the Mono readiness probe only checks the master info page.
+// waitForHBase blocks until HBase can serve the restore job.
+// Pod readiness is not enough: the Mono probe only checks the master info page, and the master
+// publishes /hbase/hbaseid before any region server has registered or hbase:meta is assigned.
 func waitForHBase(ctx context.Context, k8sClient *k8s.Client, namespace, zkQuorum string, logger *logger.Logger) error {
 	ctx, cancel := context.WithTimeout(ctx, hbaseReadyTimeout)
 	defer cancel()
@@ -133,24 +142,45 @@ func waitForHBase(ctx context.Context, k8sClient *k8s.Client, namespace, zkQuoru
 	}
 	defer closeZK()
 
-	logger.Infof("Waiting for HBase to register %s in Zookeeper...", hbaseIDZnode)
-	ticker := time.NewTicker(hbaseIDCheckInterval)
+	logger.Infof("Waiting for HBase to register its cluster ID, a region server and hbase:meta in Zookeeper...")
+	ticker := time.NewTicker(hbaseReadyCheckInterval)
 	defer ticker.Stop()
 	for {
-		exists, _, err := zkConn.Exists(hbaseIDZnode)
+		missing, err := missingHBaseZnodes(zkConn)
 		if err != nil {
-			logger.Warningf("Unable to check %s: %v", hbaseIDZnode, err)
-		} else if exists {
+			logger.Warningf("Unable to check HBase znodes: %v", err)
+		} else if missing == "" {
 			logger.Successf("HBase is ready")
 			return nil
 		}
 
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("HBase did not register %s after deleting PVCs: %w", hbaseIDZnode, ctx.Err())
+			return fmt.Errorf("HBase did not become ready after deleting PVCs, waiting for %s: %w", missing, ctx.Err())
 		case <-ticker.C:
 		}
 	}
+}
+
+// missingHBaseZnodes returns the first readiness znode HBase has not written yet, or "" when all exist.
+func missingHBaseZnodes(zkConn *zk.Conn) (string, error) {
+	for _, path := range []string{hbaseIDZnode, hbaseMetaZnode} {
+		exists, _, err := zkConn.Exists(path)
+		if err != nil {
+			return path, fmt.Errorf("failed to check znode %s: %w", path, err)
+		}
+		if !exists {
+			return path, nil
+		}
+	}
+	servers, _, err := zkConn.Children(hbaseRSZnode)
+	if err != nil && !errors.Is(err, zk.ErrNoNode) {
+		return hbaseRSZnode, fmt.Errorf("failed to list znode %s: %w", hbaseRSZnode, err)
+	}
+	if len(servers) == 0 {
+		return "a region server under " + hbaseRSZnode, nil
+	}
+	return "", nil
 }
 
 func connectZookeeper(k8sClient *k8s.Client, namespace, zkQuorum string, logger *logger.Logger) (*zk.Conn, func(), error) {
@@ -165,13 +195,13 @@ func connectZookeeper(k8sClient *k8s.Client, namespace, zkQuorum string, logger 
 	}
 	pf, err := portforward.SetupPortForward(k8sClient, namespace, zkHost, port, logger)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("failed to port-forward to Zookeeper service %s:%d: %w", zkHost, port, err)
 	}
 
 	zkConn, _, err := zk.Connect([]string{fmt.Sprintf("localhost:%d", pf.LocalPort)}, zkSessionTimeout)
 	if err != nil {
 		close(pf.StopChan)
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("failed to connect to Zookeeper service %s:%d: %w", zkHost, port, err)
 	}
 	return zkConn, func() {
 		zkConn.Close()
@@ -179,6 +209,7 @@ func connectZookeeper(k8sClient *k8s.Client, namespace, zkQuorum string, logger 
 	}, nil
 }
 
+// scaleUpHBaseAfterError runs on the k8s client's own background context, so an interrupt does not cancel recovery.
 func scaleUpHBaseAfterError(k8sClient *k8s.Client, namespace string, logger *logger.Logger, cause error) error {
 	if err := scale.ScaleUpFromAnnotations(k8sClient, namespace, hbaseSelector, logger); err != nil {
 		logger.Warningf("Failed to scale up HBase: %v", err)

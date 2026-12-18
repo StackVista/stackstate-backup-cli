@@ -2,6 +2,7 @@ package scale
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -202,26 +203,28 @@ func waitForPodsToTerminate(ctx context.Context, k8sClient *k8s.Client, namespac
 	}
 }
 
-// ScaleUpFromAnnotations scales up deployments that have pre-restore-replicas annotations
-// This is used to scale up deployments after a background restore job completes
+// ScaleUpFromAnnotations scales up deployments and statefulsets that have pre-restore-replicas annotations.
+// It attempts every annotated workload and reports all that could not be scaled up.
 //
 //nolint:revive // Package name "scale" with function "ScaleUpFromAnnotations" is intentionally verbose for clarity
 func ScaleUpFromAnnotations(k8sClient *k8s.Client, namespace, labelSelector string, log *logger.Logger) error {
 	log.Infof("Scaling up deployments from annotations (selector: %s)...", labelSelector)
 
-	scaledDeployments, err := k8sClient.ScaleUpDeploymentsFromAnnotations(namespace, labelSelector)
-	if err != nil {
-		return fmt.Errorf("failed to scale up deployments from annotations: %w", err)
+	scaledDeployments, depErr := k8sClient.ScaleUpDeploymentsFromAnnotations(namespace, labelSelector)
+	if depErr != nil {
+		depErr = fmt.Errorf("failed to scale up deployments from annotations: %w", depErr)
 	}
 
-	scaledStatefulSets, err := k8sClient.ScaleUpStatefulSetsFromAnnotations(namespace, labelSelector)
-	if err != nil {
-		return fmt.Errorf("failed to scale up statefulsets from annotations: %w", err)
+	scaledStatefulSets, stsErr := k8sClient.ScaleUpStatefulSetsFromAnnotations(namespace, labelSelector)
+	if stsErr != nil {
+		stsErr = fmt.Errorf("failed to scale up statefulsets from annotations: %w", stsErr)
 	}
 
 	if len(scaledDeployments) == 0 && len(scaledStatefulSets) == 0 {
-		log.Infof("No statefulsets found with pre-restore annotations to scale up")
-		return nil
+		if depErr == nil && stsErr == nil {
+			log.Infof("No statefulsets found with pre-restore annotations to scale up")
+		}
+		return errors.Join(depErr, stsErr)
 	}
 
 	log.Successf("Scaled up %d deployment(s) successfully:", len(scaledDeployments))
@@ -234,7 +237,7 @@ func ScaleUpFromAnnotations(k8sClient *k8s.Client, namespace, labelSelector stri
 		log.Infof("  - %s (replicas: 0 -> %d)", dep.Name, dep.Replicas)
 	}
 
-	return nil
+	return errors.Join(depErr, stsErr)
 }
 
 // WaitForReady polls until every deployment and statefulset matching the label selector

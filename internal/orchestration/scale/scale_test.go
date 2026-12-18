@@ -526,6 +526,38 @@ func TestScaleUpFromAnnotations_ZeroReplicas(t *testing.T) {
 	assert.False(t, exists)
 }
 
+// TestScaleUpFromAnnotations_ContinuesPastFailure tests that one failing workload does not leave the others down
+func TestScaleUpFromAnnotations_ContinuesPastFailure(t *testing.T) {
+	ctx := context.Background()
+	fakeClient := fake.NewSimpleClientset()
+	client := k8s.NewTestClient(fakeClient)
+	labels := map[string]string{"app": "test"}
+
+	broken := createDeployment("broken", labels, 0)
+	broken.Annotations = map[string]string{k8s.PreRestoreReplicasAnnotation: "invalid"}
+	healthy := createDeployment("healthy", labels, 0)
+	healthy.Annotations = map[string]string{k8s.PreRestoreReplicasAnnotation: "2"}
+	sts := createStatefulSet("sts1", labels, 0)
+	sts.Annotations = map[string]string{k8s.PreRestoreReplicasAnnotation: "3"}
+	for _, d := range []*appsv1.Deployment{&broken, &healthy} {
+		_, err := fakeClient.AppsV1().Deployments("test-ns").Create(ctx, d, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+	_, err := fakeClient.AppsV1().StatefulSets("test-ns").Create(ctx, &sts, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	err = ScaleUpFromAnnotations(client, "test-ns", "app=test", logger.New(true, false))
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "deployment broken")
+	healthyAfter, err := fakeClient.AppsV1().Deployments("test-ns").Get(ctx, "healthy", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), *healthyAfter.Spec.Replicas)
+	stsAfter, err := fakeClient.AppsV1().StatefulSets("test-ns").Get(ctx, "sts1", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, int32(3), *stsAfter.Spec.Replicas)
+}
+
 // Helper function to create a deployment for testing
 func createDeployment(name string, labels map[string]string, replicas int32) appsv1.Deployment {
 	return appsv1.Deployment{
