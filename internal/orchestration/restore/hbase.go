@@ -142,7 +142,7 @@ func waitForHBase(ctx context.Context, k8sClient *k8s.Client, namespace, zkQuoru
 	}
 	defer closeZK()
 
-	logger.Infof("Waiting for HBase to register its cluster ID, a region server and hbase:meta in Zookeeper...")
+	logger.Infof("Waiting for HBase to register its cluster ID, an open hbase:meta and a region server in Zookeeper...")
 	ticker := time.NewTicker(hbaseReadyCheckInterval)
 	defer ticker.Stop()
 	for {
@@ -162,16 +162,28 @@ func waitForHBase(ctx context.Context, k8sClient *k8s.Client, namespace, zkQuoru
 	}
 }
 
-// missingHBaseZnodes returns the first readiness znode HBase has not written yet, or "" when all exist.
+// missingHBaseZnodes returns what HBase has not registered in Zookeeper yet, or "" when it can serve requests.
 func missingHBaseZnodes(zkConn *zk.Conn) (string, error) {
-	for _, path := range []string{hbaseIDZnode, hbaseMetaZnode} {
-		exists, _, err := zkConn.Exists(path)
-		if err != nil {
-			return path, fmt.Errorf("failed to check znode %s: %w", path, err)
-		}
-		if !exists {
-			return path, nil
-		}
+	exists, _, err := zkConn.Exists(hbaseIDZnode)
+	if err != nil {
+		return hbaseIDZnode, fmt.Errorf("failed to check znode %s: %w", hbaseIDZnode, err)
+	}
+	if !exists {
+		return hbaseIDZnode, nil
+	}
+	data, _, err := zkConn.Get(hbaseMetaZnode)
+	if errors.Is(err, zk.ErrNoNode) {
+		return hbaseMetaZnode, nil
+	}
+	if err != nil {
+		return hbaseMetaZnode, fmt.Errorf("failed to read znode %s: %w", hbaseMetaZnode, err)
+	}
+	open, err := metaRegionOpen(data)
+	if err != nil {
+		return hbaseMetaZnode, fmt.Errorf("failed to read znode %s: %w", hbaseMetaZnode, err)
+	}
+	if !open {
+		return "hbase:meta to be OPEN in " + hbaseMetaZnode, nil
 	}
 	servers, _, err := zkConn.Children(hbaseRSZnode)
 	if err != nil && !errors.Is(err, zk.ErrNoNode) {
