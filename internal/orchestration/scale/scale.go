@@ -2,6 +2,7 @@ package scale
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -14,9 +15,12 @@ import (
 	"github.com/stackvista/stackstate-backup-cli/internal/orchestration/restorelock"
 )
 
-const (
+const podTerminationTimeout = 120 * time.Second
+
+// Variables so tests can poll faster.
+var (
 	podTerminationCheckInterval = 2 * time.Second
-	podTerminationTimeout       = 120 * time.Second
+	readinessCheckInterval      = 5 * time.Second
 )
 
 // ScaleDown scales down deployments matching the label selector and logs the results.
@@ -24,6 +28,13 @@ const (
 //
 //nolint:revive // Package name "scale" with function "ScaleDown" is intentionally verbose for clarity
 func ScaleDown(k8sClient *k8s.Client, namespace, labelSelector string, log *logger.Logger) ([]k8s.AppsScale, error) {
+	return ScaleDownWithTimeout(context.Background(), k8sClient, namespace, labelSelector, podTerminationTimeout, log)
+}
+
+// ScaleDownWithTimeout is ScaleDown with a caller-chosen limit on waiting for pods to terminate, which also stops when ctx is done.
+//
+//nolint:revive // Package name "scale" with function "ScaleDownWithTimeout" is intentionally verbose for clarity
+func ScaleDownWithTimeout(ctx context.Context, k8sClient *k8s.Client, namespace, labelSelector string, terminationTimeout time.Duration, log *logger.Logger) ([]k8s.AppsScale, error) {
 	log.Infof("Scaling down deployments (selector: %s)...", labelSelector)
 
 	scaledDeployments, err := k8sClient.ScaleDownDeployments(namespace, labelSelector)
@@ -64,7 +75,7 @@ func ScaleDown(k8sClient *k8s.Client, namespace, labelSelector string, log *logg
 	slices.Sort(podSelectors)
 	podSelectors = slices.Compact(podSelectors)
 
-	if err := waitForPodsToTerminate(k8sClient, namespace, podSelectors, log); err != nil {
+	if err := waitForPodsToTerminate(ctx, k8sClient, namespace, podSelectors, terminationTimeout, log); err != nil {
 		return scaledApps, fmt.Errorf("failed waiting for pods to terminate: %w", err)
 	}
 
@@ -151,19 +162,20 @@ func ScaleUpAndReleaseLock(k8sClient *k8s.Client, namespace, labelSelector strin
 }
 
 // waitForPodsToTerminate polls until no pod matches any of the pod selectors
-func waitForPodsToTerminate(k8sClient *k8s.Client, namespace string, podSelectors []string, log *logger.Logger) error {
-	ctx := context.Background()
+func waitForPodsToTerminate(ctx context.Context, k8sClient *k8s.Client, namespace string, podSelectors []string, terminationTimeout time.Duration, log *logger.Logger) error {
 	ticker := time.NewTicker(podTerminationCheckInterval)
 	defer ticker.Stop()
 
-	timeout := time.After(podTerminationTimeout)
+	timeout := time.After(terminationTimeout)
 
 	log.Infof("Waiting for pods to terminate...")
 
 	for {
 		select {
+		case <-ctx.Done():
+			return fmt.Errorf("stopped waiting for pods to terminate: %w", ctx.Err())
 		case <-timeout:
-			return fmt.Errorf("timeout waiting for pods to terminate after %v", podTerminationTimeout)
+			return fmt.Errorf("timeout waiting for pods to terminate after %v", terminationTimeout)
 		case <-ticker.C:
 			total := 0
 			for _, selector := range podSelectors {
@@ -191,26 +203,28 @@ func waitForPodsToTerminate(k8sClient *k8s.Client, namespace string, podSelector
 	}
 }
 
-// ScaleUpFromAnnotations scales up deployments that have pre-restore-replicas annotations
-// This is used to scale up deployments after a background restore job completes
+// ScaleUpFromAnnotations scales up deployments and statefulsets that have pre-restore-replicas annotations.
+// It attempts every annotated workload and reports all that could not be scaled up.
 //
 //nolint:revive // Package name "scale" with function "ScaleUpFromAnnotations" is intentionally verbose for clarity
 func ScaleUpFromAnnotations(k8sClient *k8s.Client, namespace, labelSelector string, log *logger.Logger) error {
 	log.Infof("Scaling up deployments from annotations (selector: %s)...", labelSelector)
 
-	scaledDeployments, err := k8sClient.ScaleUpDeploymentsFromAnnotations(namespace, labelSelector)
-	if err != nil {
-		return fmt.Errorf("failed to scale up deployments from annotations: %w", err)
+	scaledDeployments, depErr := k8sClient.ScaleUpDeploymentsFromAnnotations(namespace, labelSelector)
+	if depErr != nil {
+		depErr = fmt.Errorf("failed to scale up deployments from annotations: %w", depErr)
 	}
 
-	scaledStatefulSets, err := k8sClient.ScaleUpStatefulSetsFromAnnotations(namespace, labelSelector)
-	if err != nil {
-		return fmt.Errorf("failed to scale up statefulsets from annotations: %w", err)
+	scaledStatefulSets, stsErr := k8sClient.ScaleUpStatefulSetsFromAnnotations(namespace, labelSelector)
+	if stsErr != nil {
+		stsErr = fmt.Errorf("failed to scale up statefulsets from annotations: %w", stsErr)
 	}
 
 	if len(scaledDeployments) == 0 && len(scaledStatefulSets) == 0 {
-		log.Infof("No statefulsets found with pre-restore annotations to scale up")
-		return nil
+		if depErr == nil && stsErr == nil {
+			log.Infof("No statefulsets found with pre-restore annotations to scale up")
+		}
+		return errors.Join(depErr, stsErr)
 	}
 
 	log.Successf("Scaled up %d deployment(s) successfully:", len(scaledDeployments))
@@ -223,5 +237,61 @@ func ScaleUpFromAnnotations(k8sClient *k8s.Client, namespace, labelSelector stri
 		log.Infof("  - %s (replicas: 0 -> %d)", dep.Name, dep.Replicas)
 	}
 
-	return nil
+	return errors.Join(depErr, stsErr)
+}
+
+// WaitForReady polls until every deployment and statefulset matching the label selector
+// reports all desired replicas ready, or ctx is done.
+//
+//nolint:revive // Package name "scale" with function "WaitForReady" is intentionally verbose for clarity
+func WaitForReady(ctx context.Context, k8sClient *k8s.Client, namespace, labelSelector string, log *logger.Logger) error {
+	ticker := time.NewTicker(readinessCheckInterval)
+	defer ticker.Stop()
+
+	log.Infof("Waiting for workloads to become ready (selector: %s)...", labelSelector)
+
+	for {
+		notReady, err := notReadyWorkloads(ctx, k8sClient, namespace, labelSelector)
+		if err != nil {
+			return err
+		}
+		if len(notReady) == 0 {
+			log.Successf("All workloads are ready")
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("stopped waiting for workloads to become ready: %v: %w", notReady, ctx.Err())
+		case <-ticker.C:
+			log.Infof("Waiting for %d workload(s) to become ready: %v", len(notReady), notReady)
+		}
+	}
+}
+
+func notReadyWorkloads(ctx context.Context, k8sClient *k8s.Client, namespace, labelSelector string) ([]string, error) {
+	opts := metav1.ListOptions{LabelSelector: labelSelector}
+	var notReady []string
+
+	deployments, err := k8sClient.Clientset().AppsV1().Deployments(namespace).List(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list deployments: %w", err)
+	}
+	for _, dep := range deployments.Items {
+		if dep.Spec.Replicas != nil && dep.Status.ReadyReplicas < *dep.Spec.Replicas {
+			notReady = append(notReady, "deployment/"+dep.Name)
+		}
+	}
+
+	statefulSets, err := k8sClient.Clientset().AppsV1().StatefulSets(namespace).List(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list statefulsets: %w", err)
+	}
+	for _, sts := range statefulSets.Items {
+		if sts.Spec.Replicas != nil && sts.Status.ReadyReplicas < *sts.Spec.Replicas {
+			notReady = append(notReady, "statefulset/"+sts.Name)
+		}
+	}
+
+	return notReady, nil
 }

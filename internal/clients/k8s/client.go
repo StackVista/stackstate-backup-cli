@@ -4,6 +4,7 @@ package k8s
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -445,7 +446,10 @@ func (c *Client) ScaleDownDeployments(namespace, labelSelector string) ([]AppsSc
 }
 
 // ScaleUpDeploymentsFromAnnotations scales up deployments that have the pre-restore-replicas annotation
+//
 // Returns a list of deployments that were scaled up with their replica counts
+//
+//nolint:dupl // Deployment and StatefulSet are different K8s types requiring separate implementations
 func (c *Client) ScaleUpDeploymentsFromAnnotations(namespace, labelSelector string) ([]AppsScale, error) {
 	ctx := context.Background()
 
@@ -458,6 +462,7 @@ func (c *Client) ScaleUpDeploymentsFromAnnotations(namespace, labelSelector stri
 	}
 
 	var scaledResources []AppsScale
+	var errs []error
 	for _, dep := range deployments.Items {
 		// Check if this deployment has the annotation (to avoid unnecessary API calls)
 		if dep.Annotations == nil || dep.Annotations[PreRestoreReplicasAnnotation] == "" {
@@ -466,7 +471,8 @@ func (c *Client) ScaleUpDeploymentsFromAnnotations(namespace, labelSelector stri
 
 		scaledTo, found, err := scaleUpDeploymentFromAnnotation(ctx, c.clientset, namespace, dep.Name)
 		if err != nil {
-			return scaledResources, fmt.Errorf("failed to scale up deployment %s: %w", dep.Name, err)
+			errs = append(errs, fmt.Errorf("failed to scale up deployment %s: %w", dep.Name, err))
+			continue
 		}
 		if found {
 			scaledResources = append(scaledResources, AppsScale{
@@ -476,7 +482,7 @@ func (c *Client) ScaleUpDeploymentsFromAnnotations(namespace, labelSelector stri
 		}
 	}
 
-	return scaledResources, nil
+	return scaledResources, errors.Join(errs...)
 }
 
 // ScaleDownStatefulSets scales down statefulsets matching a label selector to 0 replicas
@@ -513,7 +519,10 @@ func (c *Client) ScaleDownStatefulSets(namespace, labelSelector string) ([]AppsS
 }
 
 // ScaleUpStatefulSetsFromAnnotations scales up statefulsets that have the pre-restore-replicas annotation
+//
 // Returns a list of statefulsets that were scaled up with their replica counts
+//
+//nolint:dupl // Deployment and StatefulSet are different K8s types requiring separate implementations
 func (c *Client) ScaleUpStatefulSetsFromAnnotations(namespace, labelSelector string) ([]AppsScale, error) {
 	ctx := context.Background()
 
@@ -526,6 +535,7 @@ func (c *Client) ScaleUpStatefulSetsFromAnnotations(namespace, labelSelector str
 	}
 
 	var scaledResources []AppsScale
+	var errs []error
 	for _, sts := range statefulSets.Items {
 		// Check if this statefulset has the annotation (to avoid unnecessary API calls)
 		if sts.Annotations == nil || sts.Annotations[PreRestoreReplicasAnnotation] == "" {
@@ -534,7 +544,8 @@ func (c *Client) ScaleUpStatefulSetsFromAnnotations(namespace, labelSelector str
 
 		scaledTo, found, err := scaleUpStatefulSetFromAnnotation(ctx, c.clientset, namespace, sts.Name)
 		if err != nil {
-			return scaledResources, fmt.Errorf("failed to scale up statefulset %s: %w", sts.Name, err)
+			errs = append(errs, fmt.Errorf("failed to scale up statefulset %s: %w", sts.Name, err))
+			continue
 		}
 		if found {
 			scaledResources = append(scaledResources, AppsScale{
@@ -544,7 +555,7 @@ func (c *Client) ScaleUpStatefulSetsFromAnnotations(namespace, labelSelector str
 		}
 	}
 
-	return scaledResources, nil
+	return scaledResources, errors.Join(errs...)
 }
 
 // NewTestClient creates a k8s Client for testing with a fake clientset.
