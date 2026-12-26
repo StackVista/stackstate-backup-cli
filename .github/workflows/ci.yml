@@ -169,7 +169,7 @@ jobs:
       - name: Import release artifacts for scanning
         run: docker import artifact-scan/rootfs.tar stackstate-backup-cli:security-scan
       - name: Scan release artifacts with Trivy, Grype, and VEX
-        uses: StackVista/image-pipeline/.github/actions/scan-image@692f34a952941ed043fb1145de4933206108c5e1 # v1.0.2
+        uses: StackVista/image-pipeline/.github/actions/scan-image@668b4e8dd1174fc25208507fcd4141f3a5c8ac26 # v1.0.3
         with:
           image: stackstate-backup-cli:security-scan
           mode: inform
